@@ -1,5 +1,13 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  onSnapshot,
+  setDoc,
+} from 'firebase/firestore';
+import {
   AdminUser,
   ContactChannel,
   ContentCategory,
@@ -20,9 +28,9 @@ import {
   DEFAULT_GIFT_THEMES,
   INITIAL_STUDIO_DATA,
 } from '../data/seed';
+import { db, stripUndefined } from '../firebase';
 
 const STORAGE_KEY = 'daily_studio_music_v3';
-const LEGACY_STORAGE_KEY = 'daily_studio_data_v1';
 const SESSION_ADMIN_KEY = 'daily_studio_current_admin_id';
 
 export type CloudSyncStatus = 'connecting' | 'online' | 'saving' | 'local';
@@ -84,63 +92,42 @@ interface StudioContextValue {
 
 const StudioContext = createContext<StudioContextValue | null>(null);
 
+function normalizeProfile(profile: StudioProfile): StudioProfile {
+  const next = { ...profile };
+  if (!next.categoryRates) {
+    next.categoryRates = DEFAULT_CATEGORY_RATES;
+  }
+  if (!next.paymentConfig) {
+    next.paymentConfig = INITIAL_STUDIO_DATA.profile.paymentConfig;
+  } else if (!next.paymentConfig.qrCodesByAmount) {
+    next.paymentConfig = { ...next.paymentConfig, qrCodesByAmount: {} };
+  }
+  if (!Array.isArray(next.customGiftThemes) || next.customGiftThemes.length === 0) {
+    next.customGiftThemes = DEFAULT_GIFT_THEMES;
+  }
+  if (!Array.isArray(next.contactChannels)) {
+    next.contactChannels = INITIAL_STUDIO_DATA.profile.contactChannels;
+  }
+  return next;
+}
+
 function loadInitialData(): StudioData {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as StudioData;
-      if (parsed.profile && Array.isArray(parsed.orders)) {
-        if (!Array.isArray(parsed.admins) || parsed.admins.length === 0) {
-          parsed.admins = INITIAL_STUDIO_DATA.admins;
-        }
-        if (!parsed.profile.categoryRates) {
-          parsed.profile.categoryRates = DEFAULT_CATEGORY_RATES;
-          parsed.profile.startingPrices = INITIAL_STUDIO_DATA.profile.startingPrices;
-        } else if (
-          parsed.profile.startingPrices?.music_only === 500 &&
-          parsed.profile.startingPrices?.music_and_video === 800
-        ) {
-          // Auto-migrate previous 500/800 table to the updated 490/790 table
-          parsed.profile.categoryRates = DEFAULT_CATEGORY_RATES;
-          parsed.profile.startingPrices = INITIAL_STUDIO_DATA.profile.startingPrices;
-        }
-        if (!Array.isArray(parsed.profile.customGiftThemes) || parsed.profile.customGiftThemes.length === 0) {
-          parsed.profile.customGiftThemes = DEFAULT_GIFT_THEMES;
-        }
-        if (!Array.isArray(parsed.feedbacks)) {
-          parsed.feedbacks = [];
-        }
-        if (!parsed.profile.paymentConfig.qrCodesByAmount) {
-          parsed.profile.paymentConfig.qrCodesByAmount = {};
-        }
-        // Migrate any old deposit_paid to paid (full payment only)
-        parsed.orders = parsed.orders.map((o) =>
-          (o.paymentStatus as string) === 'deposit_paid' ? { ...o, paymentStatus: 'paid' } : o
-        );
-        return parsed;
-      }
-    }
-
-    // Carry over user's saved admins, QR/bank config & contacts from v1 if present
-    const legacyRaw = localStorage.getItem(LEGACY_STORAGE_KEY);
-    if (legacyRaw) {
-      const legacy = JSON.parse(legacyRaw) as Partial<StudioData>;
-      return {
-        ...INITIAL_STUDIO_DATA,
-        admins: Array.isArray(legacy.admins) && legacy.admins.length > 0
-          ? legacy.admins
+    if (!raw) return INITIAL_STUDIO_DATA;
+    const parsed = JSON.parse(raw) as StudioData;
+    if (!parsed.profile || !Array.isArray(parsed.orders)) return INITIAL_STUDIO_DATA;
+    return {
+      profile: normalizeProfile(parsed.profile),
+      orders: parsed.orders,
+      portfolio: Array.isArray(parsed.portfolio) ? parsed.portfolio : INITIAL_STUDIO_DATA.portfolio,
+      channels: Array.isArray(parsed.channels) ? parsed.channels : INITIAL_STUDIO_DATA.channels,
+      admins:
+        Array.isArray(parsed.admins) && parsed.admins.length > 0
+          ? parsed.admins
           : INITIAL_STUDIO_DATA.admins,
-        profile: {
-          ...INITIAL_STUDIO_DATA.profile,
-          paymentConfig: legacy.profile?.paymentConfig || INITIAL_STUDIO_DATA.profile.paymentConfig,
-          contactChannels:
-            Array.isArray(legacy.profile?.contactChannels) && legacy.profile.contactChannels.length > 0
-              ? legacy.profile.contactChannels
-              : INITIAL_STUDIO_DATA.profile.contactChannels,
-        },
-      };
-    }
-    return INITIAL_STUDIO_DATA;
+      feedbacks: Array.isArray(parsed.feedbacks) ? parsed.feedbacks : [],
+    };
   } catch {
     return INITIAL_STUDIO_DATA;
   }
@@ -156,12 +143,18 @@ function generateOrderId(existingOrders: StudioOrder[]): string {
   return `DS-${year}-${String(maxNum + 1).padStart(3, '0')}`;
 }
 
+function sortOrdersNewest(orders: StudioOrder[]): StudioOrder[] {
+  return [...orders].sort((a, b) => {
+    if (a.createdAt !== b.createdAt) return b.createdAt.localeCompare(a.createdAt);
+    return b.id.localeCompare(a.id);
+  });
+}
+
 export function StudioProvider({ children }: { children: React.ReactNode }) {
   const [data, setData] = useState<StudioData>(loadInitialData);
   const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus>('connecting');
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
-  const isCloudAvailableRef = useRef(false);
-  const isSavingRef = useRef(false);
+  const seededRef = useRef(false);
   const dataRef = useRef<StudioData>(data);
   dataRef.current = data;
 
@@ -181,133 +174,206 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
     }
   }, [data]);
 
-  const normalizeCloudData = (raw: StudioData): StudioData => {
-    const next = { ...raw };
-    if (!Array.isArray(next.admins) || next.admins.length === 0) {
-      next.admins = INITIAL_STUDIO_DATA.admins;
-    }
-    if (!Array.isArray(next.feedbacks)) {
-      next.feedbacks = [];
-    }
-    if (!next.profile.categoryRates) {
-      next.profile.categoryRates = DEFAULT_CATEGORY_RATES;
-    }
-    if (!next.profile.paymentConfig.qrCodesByAmount) {
-      next.profile.paymentConfig.qrCodesByAmount = {};
-    }
-    if (!Array.isArray(next.profile.customGiftThemes) || next.profile.customGiftThemes.length === 0) {
-      next.profile.customGiftThemes = DEFAULT_GIFT_THEMES;
-    }
-    return next;
-  };
-
-  const pushFullStateToCloud = useCallback(async (nextData: StudioData) => {
-    if (!isCloudAvailableRef.current) return;
-    isSavingRef.current = true;
-    setCloudStatus('saving');
-    try {
-      const res = await fetch('/api/studio-state', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(nextData),
-      });
-      if (res.ok) {
-        setCloudStatus('online');
-        setLastSyncedAt(new Date().toLocaleTimeString('th-TH'));
-      }
-    } catch {
-      // keep local copy if offline temporarily
-    } finally {
-      isSavingRef.current = false;
-    }
+  const markSynced = useCallback(() => {
+    setCloudStatus('online');
+    setLastSyncedAt(new Date().toLocaleTimeString('th-TH'));
   }, []);
 
-  const postAtomicActionToCloud = useCallback(async (payload: Record<string, unknown>) => {
-    if (!isCloudAvailableRef.current) return;
-    isSavingRef.current = true;
-    setCloudStatus('saving');
-    try {
-      const res = await fetch('/api/studio-state', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...payload, fallbackSeed: dataRef.current }),
-      });
-      if (res.ok) {
-        const json = await res.json();
-        if (json?.ok && json?.data) {
-          setData(normalizeCloudData(json.data as StudioData));
+  const writePublicConfig = useCallback(
+    async (profile: StudioProfile, portfolio: PortfolioItem[], channels: CreatorChannel[]) => {
+      setCloudStatus('saving');
+      try {
+        await setDoc(
+          doc(db, 'studio', 'public_config'),
+          stripUndefined({ profile, portfolio, channels })
+        );
+        markSynced();
+      } catch {
+        setCloudStatus('local');
+      }
+    },
+    [markSynced]
+  );
+
+  const writeOrder = useCallback(
+    async (order: StudioOrder) => {
+      setCloudStatus('saving');
+      try {
+        await setDoc(doc(db, 'orders', order.id), stripUndefined(order));
+        markSynced();
+      } catch {
+        setCloudStatus('local');
+      }
+    },
+    [markSynced]
+  );
+
+  const removeOrderDoc = useCallback(
+    async (orderId: string) => {
+      setCloudStatus('saving');
+      try {
+        await deleteDoc(doc(db, 'orders', orderId));
+        markSynced();
+      } catch {
+        setCloudStatus('local');
+      }
+    },
+    [markSynced]
+  );
+
+  const writeAdminDoc = useCallback(
+    async (admin: AdminUser) => {
+      setCloudStatus('saving');
+      try {
+        await setDoc(doc(db, 'admins', admin.id), stripUndefined(admin));
+        markSynced();
+      } catch {
+        setCloudStatus('local');
+      }
+    },
+    [markSynced]
+  );
+
+  const removeAdminDoc = useCallback(
+    async (adminId: string) => {
+      setCloudStatus('saving');
+      try {
+        await deleteDoc(doc(db, 'admins', adminId));
+        markSynced();
+      } catch {
+        setCloudStatus('local');
+      }
+    },
+    [markSynced]
+  );
+
+  const writeFeedbackDoc = useCallback(
+    async (fb: FeedbackEntry) => {
+      setCloudStatus('saving');
+      try {
+        await setDoc(doc(db, 'feedbacks', fb.id), stripUndefined(fb));
+        markSynced();
+      } catch {
+        setCloudStatus('local');
+      }
+    },
+    [markSynced]
+  );
+
+  const removeFeedbackDoc = useCallback(
+    async (fbId: string) => {
+      setCloudStatus('saving');
+      try {
+        await deleteDoc(doc(db, 'feedbacks', fbId));
+        markSynced();
+      } catch {
+        setCloudStatus('local');
+      }
+    },
+    [markSynced]
+  );
+
+  // Real-time Firestore onSnapshot subscriptions across all 4 collections
+  useEffect(() => {
+    const unsubConfig = onSnapshot(
+      doc(db, 'studio', 'public_config'),
+      (snap) => {
+        if (snap.exists()) {
+          const val = snap.data() as {
+            profile?: StudioProfile;
+            portfolio?: PortfolioItem[];
+            channels?: CreatorChannel[];
+          };
+          setData((prev) => ({
+            ...prev,
+            profile: val.profile ? normalizeProfile(val.profile) : prev.profile,
+            portfolio: Array.isArray(val.portfolio) ? val.portfolio : prev.portfolio,
+            channels: Array.isArray(val.channels) ? val.channels : prev.channels,
+          }));
+          markSynced();
+        } else if (!seededRef.current) {
+          seededRef.current = true;
+          const seed = dataRef.current;
+          void writePublicConfig(seed.profile, seed.portfolio, seed.channels);
+          seed.orders.forEach((o) => void writeOrder(o));
+          seed.admins.forEach((a) => void writeAdminDoc(a));
+          seed.feedbacks.forEach((f) => void writeFeedbackDoc(f));
         }
-        setCloudStatus('online');
-        setLastSyncedAt(new Date().toLocaleTimeString('th-TH'));
+      },
+      () => {
+        setCloudStatus('local');
       }
-    } catch {
-      // ignore offline error
-    } finally {
-      isSavingRef.current = false;
-    }
-  }, []);
+    );
+
+    const unsubOrders = onSnapshot(
+      collection(db, 'orders'),
+      (snap) => {
+        if (!snap.empty) {
+          const loaded = snap.docs.map((d) => d.data() as StudioOrder);
+          setData((prev) => ({ ...prev, orders: sortOrdersNewest(loaded) }));
+          markSynced();
+        }
+      },
+      () => {
+        setCloudStatus('local');
+      }
+    );
+
+    const unsubAdmins = onSnapshot(
+      collection(db, 'admins'),
+      (snap) => {
+        if (!snap.empty) {
+          const loaded = snap.docs.map((d) => d.data() as AdminUser);
+          setData((prev) => ({ ...prev, admins: loaded }));
+          markSynced();
+        }
+      },
+      () => {
+        setCloudStatus('local');
+      }
+    );
+
+    const unsubFeedbacks = onSnapshot(
+      collection(db, 'feedbacks'),
+      (snap) => {
+        const loaded = snap.docs
+          .map((d) => d.data() as FeedbackEntry)
+          .sort((a, b) => b.id.localeCompare(a.id));
+        setData((prev) => ({ ...prev, feedbacks: loaded }));
+        markSynced();
+      },
+      () => {
+        setCloudStatus('local');
+      }
+    );
+
+    return () => {
+      unsubConfig();
+      unsubOrders();
+      unsubAdmins();
+      unsubFeedbacks();
+    };
+  }, [markSynced, writeAdminDoc, writeFeedbackDoc, writeOrder, writePublicConfig]);
 
   const refreshFromCloud = useCallback(async () => {
-    if (isSavingRef.current) return;
     try {
-      const res = await fetch('/api/studio-state', { cache: 'no-store' });
-      const contentType = res.headers.get('content-type') || '';
-      if (!res.ok || !contentType.includes('application/json')) {
-        isCloudAvailableRef.current = false;
-        setCloudStatus('local');
-        return;
+      const ordersSnap = await getDocs(collection(db, 'orders'));
+      if (!ordersSnap.empty) {
+        const loaded = ordersSnap.docs.map((d) => d.data() as StudioOrder);
+        setData((prev) => ({ ...prev, orders: sortOrdersNewest(loaded) }));
       }
-      const json = await res.json();
-      isCloudAvailableRef.current = true;
-      if (json.empty || !json.data) {
-        // First time ever: seed cloud with current data
-        await pushFullStateToCloud(dataRef.current);
-      } else {
-        setData(normalizeCloudData(json.data as StudioData));
-        setCloudStatus('online');
-        setLastSyncedAt(new Date().toLocaleTimeString('th-TH'));
-      }
+      markSynced();
     } catch {
-      isCloudAvailableRef.current = false;
       setCloudStatus('local');
     }
-  }, [pushFullStateToCloud]);
-
-  // Initial hydrate + periodic 12s sync + focus sync for multi-device collaboration
-  useEffect(() => {
-    refreshFromCloud();
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible' && isCloudAvailableRef.current) {
-        refreshFromCloud();
-      }
-    }, 12000);
-    const onFocus = () => {
-      if (isCloudAvailableRef.current) refreshFromCloud();
-    };
-    window.addEventListener('focus', onFocus);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener('focus', onFocus);
-    };
-  }, [refreshFromCloud]);
-
-  // Helper for admin mutations that persist full state to cloud
-  const commitAdminMutation = (updater: (prev: StudioData) => StudioData) => {
-    setData((prev) => {
-      const next = updater(prev);
-      void pushFullStateToCloud(next);
-      return next;
-    });
-  };
+  }, [markSynced]);
 
   const currentAdmin = data.admins.find((a) => a.id === currentAdminId) ?? null;
 
   const loginAdmin = (pin: string, username?: string) => {
     const trimmedPin = pin.trim();
     const trimmedUser = (username || '').trim().toLowerCase();
-    if (!trimmedPin) {
-      return { ok: false, error: 'กรุณากรอกรหัสผ่านแอดมิน' };
-    }
+    if (!trimmedPin) return { ok: false, error: 'กรุณากรอกรหัสผ่านแอดมิน' };
 
     const matched = data.admins.find((a) => {
       if (trimmedUser) {
@@ -316,9 +382,7 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
       return a.pin === trimmedPin;
     });
 
-    if (!matched) {
-      return { ok: false, error: 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง' };
-    }
+    if (!matched) return { ok: false, error: 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง' };
 
     setCurrentAdminId(matched.id);
     try {
@@ -350,7 +414,6 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
     if (data.admins.some((a) => a.username.toLowerCase() === cleanUsername)) {
       return { ok: false, error: 'ชื่อผู้ใช้นี้มีอยู่แล้ว กรุณาใช้ชื่ออื่น' };
     }
-
     const created: AdminUser = {
       id: `adm-${Date.now()}`,
       name: input.name.trim(),
@@ -359,32 +422,28 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
       role: input.role,
       createdAt: new Date().toISOString().slice(0, 10),
     };
-
-    commitAdminMutation((prev) => ({
-      ...prev,
-      admins: [...prev.admins, created],
-    }));
+    setData((prev) => ({ ...prev, admins: [...prev.admins, created] }));
+    void writeAdminDoc(created);
     return { ok: true };
   };
 
   const updateAdmin: StudioContextValue['updateAdmin'] = (id, patch) => {
-    commitAdminMutation((prev) => ({
-      ...prev,
-      admins: prev.admins.map((a) => (a.id === id ? { ...a, ...patch } : a)),
-    }));
+    setData((prev) => {
+      const nextAdmins = prev.admins.map((a) => {
+        if (a.id !== id) return a;
+        const updated = { ...a, ...patch };
+        void writeAdminDoc(updated);
+        return updated;
+      });
+      return { ...prev, admins: nextAdmins };
+    });
   };
 
   const deleteAdmin: StudioContextValue['deleteAdmin'] = (id) => {
-    if (data.admins.length <= 1) {
-      return { ok: false, error: 'ไม่สามารถลบแอดมินคนสุดท้ายได้' };
-    }
-    if (id === currentAdminId) {
-      return { ok: false, error: 'ไม่สามารถลบบัญชีที่กำลังใช้งานอยู่ได้' };
-    }
-    commitAdminMutation((prev) => ({
-      ...prev,
-      admins: prev.admins.filter((a) => a.id !== id),
-    }));
+    if (data.admins.length <= 1) return { ok: false, error: 'ไม่สามารถลบแอดมินคนสุดท้ายได้' };
+    if (id === currentAdminId) return { ok: false, error: 'ไม่สามารถลบบัญชีที่กำลังใช้งานอยู่ได้' };
+    setData((prev) => ({ ...prev, admins: prev.admins.filter((a) => a.id !== id) }));
+    void removeAdminDoc(id);
     return { ok: true };
   };
 
@@ -439,49 +498,40 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
       paidAt: input.paidAt,
     };
 
-    setData((prev) => ({
-      ...prev,
-      orders: [newOrder, ...prev.orders],
-    }));
-    void postAtomicActionToCloud({ action: 'create_order', order: newOrder });
+    setData((prev) => ({ ...prev, orders: [newOrder, ...prev.orders] }));
+    void writeOrder(newOrder);
     return newOrder;
   };
 
-  const verifyOrderPayment = (id: string) => {
-    commitAdminMutation((prev) => ({
+  const mutateOrder = (id: string, fn: (o: StudioOrder) => StudioOrder) => {
+    setData((prev) => ({
       ...prev,
       orders: prev.orders.map((order) => {
         if (order.id !== id) return order;
-        return {
-          ...order,
-          paymentStatus: 'paid',
-          status: order.status === 'new' || order.status === 'quoting' ? 'in_production' : order.status,
-          receiptNumber: order.receiptNumber || `RCP-${order.id}`,
-          receiptIssuedAt: order.receiptIssuedAt || new Date().toISOString().slice(0, 10),
-        };
+        const updated = fn(order);
+        void writeOrder(updated);
+        return updated;
       }),
     }));
   };
 
-  const confirmClientDraft = (id: string, chosenVersion: number) => {
-    setData((prev) => ({
-      ...prev,
-      orders: prev.orders.map((order) =>
-        order.id === id
-          ? {
-              ...order,
-              confirmedLyricVersion: chosenVersion,
-              draftConfirmedByClient: true,
-              status: order.status === 'review' ? 'in_production' : order.status,
-            }
-          : order
-      ),
+  const verifyOrderPayment = (id: string) => {
+    mutateOrder(id, (order) => ({
+      ...order,
+      paymentStatus: 'paid',
+      status: order.status === 'new' || order.status === 'quoting' ? 'in_production' : order.status,
+      receiptNumber: order.receiptNumber || `RCP-${order.id}`,
+      receiptIssuedAt: order.receiptIssuedAt || new Date().toISOString().slice(0, 10),
     }));
-    void postAtomicActionToCloud({
-      action: 'client_confirm_draft',
-      orderId: id,
-      chosenVersion,
-    });
+  };
+
+  const confirmClientDraft = (id: string, chosenVersion: number) => {
+    mutateOrder(id, (order) => ({
+      ...order,
+      confirmedLyricVersion: chosenVersion,
+      draftConfirmedByClient: true,
+      status: order.status === 'review' ? 'in_production' : order.status,
+    }));
   };
 
   const submitClientRevision = (
@@ -495,75 +545,85 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
       verified: isFree,
       createdAt: new Date().toLocaleString('th-TH'),
     };
-
-    setData((prev) => ({
-      ...prev,
-      orders: prev.orders.map((order) => {
-        if (order.id !== id) return order;
-        const nextLyricsUsed =
-          req.target === 'lyrics'
-            ? (order.lyricsRevisionsUsed ?? 0) + 1
-            : (order.lyricsRevisionsUsed ?? 0);
-        const nextVideoUsed =
-          req.target === 'video'
-            ? (order.videoRevisionsUsed ?? 0) + 1
-            : (order.videoRevisionsUsed ?? 0);
-
-        return {
-          ...order,
-          lyricsRevisionsUsed: nextLyricsUsed,
-          videoRevisionsUsed: nextVideoUsed,
-          draftConfirmedByClient: false,
-          extraRevisions: [...(order.extraRevisions ?? []), newRev],
-        };
-      }),
+    mutateOrder(id, (order) => ({
+      ...order,
+      lyricsRevisionsUsed:
+        req.target === 'lyrics'
+          ? (order.lyricsRevisionsUsed ?? 0) + 1
+          : (order.lyricsRevisionsUsed ?? 0),
+      videoRevisionsUsed:
+        req.target === 'video'
+          ? (order.videoRevisionsUsed ?? 0) + 1
+          : (order.videoRevisionsUsed ?? 0),
+      draftConfirmedByClient: false,
+      extraRevisions: [...(order.extraRevisions ?? []), newRev],
     }));
-    void postAtomicActionToCloud({
-      action: 'client_submit_revision',
-      orderId: id,
-      revision: newRev,
-    });
   };
 
   const verifyExtraRevision = (orderId: string, revisionId: string) => {
-    commitAdminMutation((prev) => ({
-      ...prev,
-      orders: prev.orders.map((order) => {
-        if (order.id !== orderId) return order;
-        return {
-          ...order,
-          extraRevisions: (order.extraRevisions ?? []).map((rev) =>
-            rev.id === revisionId ? { ...rev, verified: true } : rev
-          ),
-        };
-      }),
+    mutateOrder(orderId, (order) => ({
+      ...order,
+      extraRevisions: (order.extraRevisions ?? []).map((rev) =>
+        rev.id === revisionId ? { ...rev, verified: true } : rev
+      ),
     }));
   };
 
   const approveFinalHandover = (orderId: string, approved: boolean) => {
-    commitAdminMutation((prev) => ({
-      ...prev,
-      orders: prev.orders.map((order) =>
-        order.id === orderId
-          ? {
-              ...order,
-              finalHandoverApproved: approved,
-              status: approved ? 'completed' : order.status,
-              receiptNumber: approved ? order.receiptNumber || `RCP-${order.id}` : order.receiptNumber,
-              receiptIssuedAt: approved
-                ? order.receiptIssuedAt || new Date().toISOString().slice(0, 10)
-                : order.receiptIssuedAt,
-            }
-          : order
-      ),
+    mutateOrder(orderId, (order) => ({
+      ...order,
+      finalHandoverApproved: approved,
+      status: approved ? 'completed' : order.status,
+      receiptNumber: approved ? order.receiptNumber || `RCP-${order.id}` : order.receiptNumber,
+      receiptIssuedAt: approved
+        ? order.receiptIssuedAt || new Date().toISOString().slice(0, 10)
+        : order.receiptIssuedAt,
     }));
+  };
+
+  const issueOrderReceipt = (id: string) => {
+    mutateOrder(id, (order) => ({
+      ...order,
+      receiptNumber: order.receiptNumber || `RCP-${order.id}`,
+      receiptIssuedAt: order.receiptIssuedAt || new Date().toISOString().slice(0, 10),
+    }));
+  };
+
+  const updateOrder = (id: string, patch: Partial<StudioOrder>) => {
+    mutateOrder(id, (order) => {
+      const nextJobType: JobType = patch.jobType ?? order.jobType;
+      const checklist =
+        patch.checklist ??
+        (patch.jobType && patch.jobType !== order.jobType
+          ? createDefaultChecklist(nextJobType)
+          : order.checklist);
+      return { ...order, ...patch, checklist };
+    });
+  };
+
+  const deleteOrder = (id: string) => {
+    setData((prev) => ({ ...prev, orders: prev.orders.filter((o) => o.id !== id) }));
+    void removeOrderDoc(id);
+  };
+
+  const mutatePublicConfig = (
+    updater: (prev: StudioData) => {
+      profile: StudioProfile;
+      portfolio: PortfolioItem[];
+      channels: CreatorChannel[];
+    }
+  ) => {
+    setData((prev) => {
+      const next = updater(prev);
+      void writePublicConfig(next.profile, next.portfolio, next.channels);
+      return { ...prev, ...next };
+    });
   };
 
   const setQrCodeForAmount = (amountKey: string, dataUrl: string) => {
     const cleanKey = amountKey.trim();
     if (!cleanKey) return;
-    commitAdminMutation((prev) => ({
-      ...prev,
+    mutatePublicConfig((prev) => ({
       profile: {
         ...prev.profile,
         paymentConfig: {
@@ -574,59 +634,24 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
           },
         },
       },
+      portfolio: prev.portfolio,
+      channels: prev.channels,
     }));
   };
 
   const removeQrCodeForAmount = (amountKey: string) => {
-    commitAdminMutation((prev) => {
+    mutatePublicConfig((prev) => {
       const nextMap = { ...(prev.profile.paymentConfig.qrCodesByAmount ?? {}) };
       delete nextMap[amountKey];
       return {
-        ...prev,
         profile: {
           ...prev.profile,
-          paymentConfig: {
-            ...prev.profile.paymentConfig,
-            qrCodesByAmount: nextMap,
-          },
+          paymentConfig: { ...prev.profile.paymentConfig, qrCodesByAmount: nextMap },
         },
+        portfolio: prev.portfolio,
+        channels: prev.channels,
       };
     });
-  };
-
-  const addFeedback = (input: Omit<FeedbackEntry, 'id' | 'createdAt'>) => {
-    const created: FeedbackEntry = {
-      ...input,
-      id: `fb-${Date.now()}`,
-      createdAt: new Date().toLocaleString('th-TH'),
-    };
-    setData((prev) => ({
-      ...prev,
-      feedbacks: [created, ...(prev.feedbacks ?? [])],
-    }));
-    void postAtomicActionToCloud({ action: 'add_feedback', feedback: created });
-  };
-
-  const deleteFeedback = (id: string) => {
-    commitAdminMutation((prev) => ({
-      ...prev,
-      feedbacks: (prev.feedbacks ?? []).filter((f) => f.id !== id),
-    }));
-  };
-
-  const issueOrderReceipt = (id: string) => {
-    commitAdminMutation((prev) => ({
-      ...prev,
-      orders: prev.orders.map((order) =>
-        order.id === id
-          ? {
-              ...order,
-              receiptNumber: order.receiptNumber || `RCP-${order.id}`,
-              receiptIssuedAt: order.receiptIssuedAt || new Date().toISOString().slice(0, 10),
-            }
-          : order
-      ),
-    }));
   };
 
   const updateCategoryRate = (
@@ -635,7 +660,7 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
     tier: DurationTier,
     price: number
   ) => {
-    commitAdminMutation((prev) => {
+    mutatePublicConfig((prev) => {
       const nextRates = {
         ...prev.profile.categoryRates,
         [category]: {
@@ -646,13 +671,9 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
           },
         },
       };
-
       const categories = Object.keys(nextRates) as ContentCategory[];
-      const minFor = (jt: JobType) =>
-        Math.min(...categories.map((c) => nextRates[c][jt].short));
-
+      const minFor = (jt: JobType) => Math.min(...categories.map((c) => nextRates[c][jt].short));
       return {
-        ...prev,
         profile: {
           ...prev.profile,
           categoryRates: nextRates,
@@ -662,150 +683,149 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
             music_and_video: minFor('music_and_video'),
           },
         },
+        portfolio: prev.portfolio,
+        channels: prev.channels,
       };
     });
   };
 
   const updatePaymentConfig = (patch: Partial<PaymentConfig>) => {
-    commitAdminMutation((prev) => ({
-      ...prev,
+    mutatePublicConfig((prev) => ({
       profile: {
         ...prev.profile,
-        paymentConfig: {
-          ...prev.profile.paymentConfig,
-          ...patch,
-        },
+        paymentConfig: { ...prev.profile.paymentConfig, ...patch },
       },
+      portfolio: prev.portfolio,
+      channels: prev.channels,
     }));
   };
 
   const addContactChannel = (channel: Omit<ContactChannel, 'id'>) => {
-    const created: ContactChannel = {
-      ...channel,
-      id: `ct-${Date.now()}`,
-    };
-    commitAdminMutation((prev) => ({
-      ...prev,
+    const created: ContactChannel = { ...channel, id: `ct-${Date.now()}` };
+    mutatePublicConfig((prev) => ({
       profile: {
         ...prev.profile,
         contactChannels: [...prev.profile.contactChannels, created],
       },
+      portfolio: prev.portfolio,
+      channels: prev.channels,
     }));
   };
 
   const deleteContactChannel = (id: string) => {
-    commitAdminMutation((prev) => ({
-      ...prev,
+    mutatePublicConfig((prev) => ({
       profile: {
         ...prev.profile,
         contactChannels: prev.profile.contactChannels.filter((c) => c.id !== id),
       },
+      portfolio: prev.portfolio,
+      channels: prev.channels,
     }));
   };
 
   const addGiftTheme = (theme: string) => {
     const clean = theme.trim();
     if (!clean) return;
-    commitAdminMutation((prev) => {
-      if (prev.profile.customGiftThemes.includes(clean)) return prev;
+    mutatePublicConfig((prev) => {
+      if (prev.profile.customGiftThemes.includes(clean)) {
+        return { profile: prev.profile, portfolio: prev.portfolio, channels: prev.channels };
+      }
       return {
-        ...prev,
         profile: {
           ...prev.profile,
           customGiftThemes: [...prev.profile.customGiftThemes, clean],
         },
+        portfolio: prev.portfolio,
+        channels: prev.channels,
       };
     });
   };
 
   const deleteGiftTheme = (theme: string) => {
-    commitAdminMutation((prev) => ({
-      ...prev,
+    mutatePublicConfig((prev) => ({
       profile: {
         ...prev.profile,
         customGiftThemes: prev.profile.customGiftThemes.filter((t) => t !== theme),
       },
-    }));
-  };
-
-  const updateOrder = (id: string, patch: Partial<StudioOrder>) => {
-    commitAdminMutation((prev) => ({
-      ...prev,
-      orders: prev.orders.map((order) => {
-        if (order.id !== id) return order;
-        const nextJobType: JobType = patch.jobType ?? order.jobType;
-        const checklist =
-          patch.checklist ??
-          (patch.jobType && patch.jobType !== order.jobType
-            ? createDefaultChecklist(nextJobType)
-            : order.checklist);
-        return { ...order, ...patch, checklist };
-      }),
-    }));
-  };
-
-  const deleteOrder = (id: string) => {
-    commitAdminMutation((prev) => ({
-      ...prev,
-      orders: prev.orders.filter((o) => o.id !== id),
+      portfolio: prev.portfolio,
+      channels: prev.channels,
     }));
   };
 
   const addPortfolioItem = (item: Omit<PortfolioItem, 'id'>) => {
-    const created: PortfolioItem = {
-      ...item,
-      id: `pf-${Date.now()}`,
-    };
-    commitAdminMutation((prev) => ({
-      ...prev,
+    const created: PortfolioItem = { ...item, id: `pf-${Date.now()}` };
+    mutatePublicConfig((prev) => ({
+      profile: prev.profile,
       portfolio: [created, ...prev.portfolio],
+      channels: prev.channels,
     }));
   };
 
   const updatePortfolioItem = (id: string, patch: Partial<PortfolioItem>) => {
-    commitAdminMutation((prev) => ({
-      ...prev,
+    mutatePublicConfig((prev) => ({
+      profile: prev.profile,
       portfolio: prev.portfolio.map((p) => (p.id === id ? { ...p, ...patch } : p)),
+      channels: prev.channels,
     }));
   };
 
   const deletePortfolioItem = (id: string) => {
-    commitAdminMutation((prev) => ({
-      ...prev,
+    mutatePublicConfig((prev) => ({
+      profile: prev.profile,
       portfolio: prev.portfolio.filter((p) => p.id !== id),
+      channels: prev.channels,
     }));
   };
 
   const addChannel = (channel: Omit<CreatorChannel, 'id'>) => {
-    const created: CreatorChannel = {
-      ...channel,
-      id: `ch-${Date.now()}`,
-    };
-    commitAdminMutation((prev) => ({
-      ...prev,
+    const created: CreatorChannel = { ...channel, id: `ch-${Date.now()}` };
+    mutatePublicConfig((prev) => ({
+      profile: prev.profile,
+      portfolio: prev.portfolio,
       channels: [...prev.channels, created],
     }));
   };
 
   const updateChannel = (id: string, patch: Partial<CreatorChannel>) => {
-    commitAdminMutation((prev) => ({
-      ...prev,
+    mutatePublicConfig((prev) => ({
+      profile: prev.profile,
+      portfolio: prev.portfolio,
       channels: prev.channels.map((c) => (c.id === id ? { ...c, ...patch } : c)),
     }));
   };
 
   const deleteChannel = (id: string) => {
-    commitAdminMutation((prev) => ({
-      ...prev,
+    mutatePublicConfig((prev) => ({
+      profile: prev.profile,
+      portfolio: prev.portfolio,
       channels: prev.channels.filter((c) => c.id !== id),
     }));
   };
 
   const updateProfile = (patch: Partial<StudioProfile>) => {
-    commitAdminMutation((prev) => ({
-      ...prev,
+    mutatePublicConfig((prev) => ({
       profile: { ...prev.profile, ...patch },
+      portfolio: prev.portfolio,
+      channels: prev.channels,
     }));
+  };
+
+  const addFeedback = (input: Omit<FeedbackEntry, 'id' | 'createdAt'>) => {
+    const created: FeedbackEntry = {
+      ...input,
+      id: `fb-${Date.now()}`,
+      createdAt: new Date().toLocaleString('th-TH'),
+    };
+    setData((prev) => ({ ...prev, feedbacks: [created, ...(prev.feedbacks ?? [])] }));
+    void writeFeedbackDoc(created);
+  };
+
+  const deleteFeedback = (id: string) => {
+    setData((prev) => ({
+      ...prev,
+      feedbacks: (prev.feedbacks ?? []).filter((f) => f.id !== id),
+    }));
+    void removeFeedbackDoc(id);
   };
 
   const exportJson = () => JSON.stringify(data, null, 2);
@@ -816,9 +836,22 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
       if (!parsed.profile || !Array.isArray(parsed.orders)) {
         return { ok: false, error: 'รูปแบบไฟล์ JSON ไม่ถูกต้อง' };
       }
-      const normalized = normalizeCloudData(parsed);
-      setData(normalized);
-      void pushFullStateToCloud(normalized);
+      const next: StudioData = {
+        profile: normalizeProfile(parsed.profile),
+        orders: parsed.orders,
+        portfolio: parsed.portfolio || [],
+        channels: parsed.channels || [],
+        admins:
+          Array.isArray(parsed.admins) && parsed.admins.length > 0
+            ? parsed.admins
+            : INITIAL_STUDIO_DATA.admins,
+        feedbacks: parsed.feedbacks || [],
+      };
+      setData(next);
+      void writePublicConfig(next.profile, next.portfolio, next.channels);
+      next.orders.forEach((o) => void writeOrder(o));
+      next.admins.forEach((a) => void writeAdminDoc(a));
+      next.feedbacks.forEach((f) => void writeFeedbackDoc(f));
       return { ok: true };
     } catch {
       return { ok: false, error: 'ไม่สามารถอ่านไฟล์ JSON ได้' };
@@ -827,7 +860,13 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
 
   const resetDemoData = () => {
     setData(INITIAL_STUDIO_DATA);
-    void pushFullStateToCloud(INITIAL_STUDIO_DATA);
+    void writePublicConfig(
+      INITIAL_STUDIO_DATA.profile,
+      INITIAL_STUDIO_DATA.portfolio,
+      INITIAL_STUDIO_DATA.channels
+    );
+    INITIAL_STUDIO_DATA.orders.forEach((o) => void writeOrder(o));
+    INITIAL_STUDIO_DATA.admins.forEach((a) => void writeAdminDoc(a));
   };
 
   return (
